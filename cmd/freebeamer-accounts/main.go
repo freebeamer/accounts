@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -25,40 +24,37 @@ import (
 )
 
 func main() {
-	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
-const usage = `freebeamer-accounts: FreeBeamer accounts, logins and rights
+const usage = `freebeamer-accounts: FreeBeamer garage memberships, roles and rights
+
+People sign in at the auth service (freebeamer/auth) and exchange that
+session here for a short-lived access token for one garage.
 
 Usage:
-  freebeamer-accounts serve [--addr HOST:PORT] [--database-url URL] [--signing-key PATH]
-                            [--access-ttl D] [--refresh-ttl D] [--allow-registration] [--trust-proxy]
-                            [--internal-addr HOST:PORT] [--internal-token TOKEN]
+  freebeamer-accounts serve [--addr HOST:PORT] [--internal-addr HOST:PORT] [--database-url URL]
+                            [--auth-url URL] [--signing-key PATH] [--access-ttl D] [--internal-token TOKEN]
   freebeamer-accounts migrate [--database-url URL]
   freebeamer-accounts keygen --out PATH
-  freebeamer-accounts account create --email EMAIL --name NAME [--database-url URL]   (password on stdin)
-  freebeamer-accounts account disable --email EMAIL [--database-url URL]
-  freebeamer-accounts membership grant --email EMAIL --garage UUID --role ROLE [--database-url URL]
-  freebeamer-accounts membership revoke --email EMAIL --garage UUID [--database-url URL]
+  freebeamer-accounts membership grant --account-id TUNER_ID --garage UUID --role ROLE [--database-url URL]
+  freebeamer-accounts membership revoke --account-id TUNER_ID --garage UUID [--database-url URL]
 
-Roles: owner, manager, technician, viewer.
+Roles: owner, manager, technician, viewer. TUNER_ID is the auth tuner ID.
 --database-url defaults to $FREEBEAMER_ACCOUNTS_DATABASE_URL.
+--auth-url defaults to $FREEBEAMER_AUTH_URL.
 --signing-key defaults to $FREEBEAMER_ACCOUNTS_SIGNING_KEY_FILE.
 --internal-token defaults to $FREEBEAMER_INTERNAL_TOKEN.
 `
 
-func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+func run(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		return errors.New(strings.TrimSpace(usage))
 	}
 	switch strings.Join(args[:min(2, len(args))], " ") {
-	case "account create":
-		return accountCreate(args[2:], stdin, stdout, stderr)
-	case "account disable":
-		return accountDisable(args[2:], stdout, stderr)
 	case "membership grant":
 		return membershipChange(args[2:], true, stdout, stderr)
 	case "membership revoke":
@@ -104,13 +100,14 @@ func serve(args []string, stdout, stderr io.Writer) error {
 	dbURL := databaseFlag(set)
 	keyPath := set.String("signing-key", os.Getenv("FREEBEAMER_ACCOUNTS_SIGNING_KEY_FILE"), "Ed25519 private key (PEM, PKCS#8)")
 	accessTTL := set.Duration("access-ttl", 15*time.Minute, "access token lifetime")
-	refreshTTL := set.Duration("refresh-ttl", 30*24*time.Hour, "refresh token lifetime")
-	allowRegistration := set.Bool("allow-registration", false, "enable open self-registration at POST /v1/register")
-	trustProxy := set.Bool("trust-proxy", false, "take the client IP from X-Real-IP (only behind the nginx proxy)")
+	authURL := set.String("auth-url", os.Getenv("FREEBEAMER_AUTH_URL"), "base URL of the auth service")
 	internalAddr := set.String("internal-addr", ":8081", "address for the service-to-service API (never publish it)")
 	internalToken := set.String("internal-token", os.Getenv("FREEBEAMER_INTERNAL_TOKEN"), "shared secret for the service-to-service API (defaults to $FREEBEAMER_INTERNAL_TOKEN; empty disables it)")
 	if err := set.Parse(args); err != nil {
 		return err
+	}
+	if *authURL == "" {
+		return errors.New("serve: --auth-url or $FREEBEAMER_AUTH_URL is required")
 	}
 	if *keyPath == "" {
 		return errors.New("serve: --signing-key or $FREEBEAMER_ACCOUNTS_SIGNING_KEY_FILE is required")
@@ -127,15 +124,13 @@ func serve(args []string, stdout, stderr io.Writer) error {
 	}
 	defer pool.Close()
 	server, err := accounts.NewServer(accounts.Config{
-		Store: store, Signer: token.NewSigner(key),
-		AccessTTL: *accessTTL, RefreshTTL: *refreshTTL,
-		AllowRegistration: *allowRegistration, TrustProxy: *trustProxy,
-		InternalToken: *internalToken,
+		Store: store, Signer: token.NewSigner(key), Auth: accounts.NewAuthClient(*authURL),
+		AccessTTL: *accessTTL, InternalToken: *internalToken,
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "freebeamer-accounts: listening on %s (key %s)\n", *addr, token.KeyID(key.Public().(ed25519.PublicKey)))
+	fmt.Fprintf(stdout, "freebeamer-accounts: listening on %s (key %s, auth %s)\n", *addr, token.KeyID(key.Public().(ed25519.PublicKey)), *authURL)
 	if *internalToken != "" {
 		fmt.Fprintf(stdout, "freebeamer-accounts: internal API on %s\n", *internalAddr)
 	}
@@ -214,67 +209,10 @@ func readKey(path string) (ed25519.PrivateKey, error) {
 	return key, nil
 }
 
-func accountCreate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	set := flag.NewFlagSet("account create", flag.ContinueOnError)
-	set.SetOutput(stderr)
-	email := set.String("email", "", "account email")
-	name := set.String("name", "", "display name")
-	dbURL := databaseFlag(set)
-	if err := set.Parse(args); err != nil {
-		return err
-	}
-	fmt.Fprintln(stderr, "password (read from stdin, one line):")
-	line, err := bufio.NewReader(stdin).ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return err
-	}
-	hash, err := accounts.HashPassword(strings.TrimRight(line, "\r\n"))
-	if err != nil {
-		return err
-	}
-	ctx := context.Background()
-	pool, store, err := openStore(ctx, *dbURL)
-	if err != nil {
-		return err
-	}
-	defer pool.Close()
-	account, err := store.CreateAccount(ctx, *email, *name, hash)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "created account %s (%s)\n", account.ID, account.Email)
-	return nil
-}
-
-func accountDisable(args []string, stdout, stderr io.Writer) error {
-	set := flag.NewFlagSet("account disable", flag.ContinueOnError)
-	set.SetOutput(stderr)
-	email := set.String("email", "", "account email")
-	dbURL := databaseFlag(set)
-	if err := set.Parse(args); err != nil {
-		return err
-	}
-	ctx := context.Background()
-	pool, store, err := openStore(ctx, *dbURL)
-	if err != nil {
-		return err
-	}
-	defer pool.Close()
-	account, err := store.AccountByEmail(ctx, *email)
-	if err != nil {
-		return err
-	}
-	if err := store.DisableAccount(ctx, account.ID); err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "disabled %s and revoked its sessions\n", account.Email)
-	return nil
-}
-
 func membershipChange(args []string, grant bool, stdout, stderr io.Writer) error {
 	set := flag.NewFlagSet("membership", flag.ContinueOnError)
 	set.SetOutput(stderr)
-	email := set.String("email", "", "account email")
+	accountIDFlag := set.String("account-id", "", "auth tuner ID")
 	garage := set.String("garage", "", "garage UUID")
 	role := set.String("role", "", "role (grant only)")
 	dbURL := databaseFlag(set)
@@ -285,26 +223,29 @@ func membershipChange(args []string, grant bool, stdout, stderr io.Writer) error
 	if err != nil {
 		return fmt.Errorf("--garage: %w", err)
 	}
+	accountID, err := uuid.Parse(*accountIDFlag)
+	if err != nil {
+		return fmt.Errorf("--account-id: %w", err)
+	}
 	ctx := context.Background()
 	pool, store, err := openStore(ctx, *dbURL)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
-	account, err := store.AccountByEmail(ctx, *email)
-	if err != nil {
-		return err
-	}
 	if grant {
-		if err := store.GrantMembership(ctx, account.ID, garageID, *role, nil); err != nil {
+		if err := store.CreatePendingAccount(ctx, accountID); err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "%s is %s of garage %s\n", account.Email, *role, garageID)
+		if err := store.GrantMembership(ctx, accountID, garageID, *role, nil); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "%s is %s of garage %s\n", accountID, *role, garageID)
 		return nil
 	}
-	if err := store.RevokeMembership(ctx, account.ID, garageID); err != nil {
+	if err := store.RevokeMembership(ctx, accountID, garageID); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "removed %s from garage %s\n", account.Email, garageID)
+	fmt.Fprintf(stdout, "removed %s from garage %s\n", accountID, garageID)
 	return nil
 }

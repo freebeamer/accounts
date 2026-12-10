@@ -20,4 +20,4 @@ USER accounts
 EXPOSE 8080
 
 ENTRYPOINT ["/app/freebeamer-accounts"]
-CMD ["serve", "--addr", ":8080", "--trust-proxy"]
+CMD ["serve", "--addr", ":8080"]
