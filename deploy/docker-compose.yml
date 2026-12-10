@@ -1,0 +1,56 @@
+# FreeBeamer platform services: one PostgreSQL holding a separate
+# database per service, and the accounts service. garage and vehicles
+# join the same "freebeamer" network in later phases.
+#
+# Postgres is not published to the host; only accounts' HTTP port is,
+# on loopback, for the nginx TLS proxy.
+
+services:
+  freebeamer-postgres:
+    image: postgres:16-alpine
+    container_name: freebeamer-postgres
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_USER: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - freebeamer
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  freebeamer-accounts:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: freebeamer-accounts
+    restart: unless-stopped
+    depends_on:
+      freebeamer-postgres:
+        condition: service_healthy
+    environment:
+      FREEBEAMER_ACCOUNTS_DATABASE_URL: postgres://accounts:${FREEBEAMER_ACCOUNTS_DB_PASSWORD}@freebeamer-postgres:5432/accounts?sslmode=disable
+      FREEBEAMER_ACCOUNTS_SIGNING_KEY_FILE: /run/secrets/accounts_signing_key
+    secrets:
+      - accounts_signing_key
+    networks:
+      - freebeamer
+    ports:
+      - "127.0.0.1:8096:8080"
+
+secrets:
+  accounts_signing_key:
+    file: ./secrets/accounts-signing-key.pem
+
+volumes:
+  postgres-data:
+
+networks:
+  freebeamer:
+    name: freebeamer
