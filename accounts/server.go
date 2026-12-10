@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -34,6 +35,10 @@ type Config struct {
 	// TrustProxy takes the client IP from X-Real-IP (set by the nginx
 	// in front of the service) for login rate limiting.
 	TrustProxy bool
+	// InternalToken authorizes the service-to-service API, which is
+	// served on its own listener that is never published outside the
+	// Docker network. Empty disables the internal API.
+	InternalToken string
 }
 
 type Server struct {
@@ -46,6 +51,8 @@ type Server struct {
 	trustProxy        bool
 	limiter           *limiter
 	mux               *http.ServeMux
+	internal          *http.ServeMux
+	internalToken     string
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -62,7 +69,10 @@ func NewServer(cfg Config) (*Server, error) {
 		trustProxy:        cfg.TrustProxy,
 		limiter:           newLimiter(15*time.Minute, 10, 50),
 		mux:               http.NewServeMux(),
+		internal:          http.NewServeMux(),
+		internalToken:     cfg.InternalToken,
 	}
+	s.internal.HandleFunc("POST /internal/v1/garages/{garage}/owner", s.requireInternal(s.bootstrapOwner))
 	m := s.mux
 	m.HandleFunc("GET /healthz", s.healthz)
 	m.HandleFunc("GET /.well-known/jwks.json", s.jwks)
@@ -81,19 +91,34 @@ func NewServer(cfg Config) (*Server, error) {
 
 func (s *Server) Handler() http.Handler { return s.mux }
 
-// Serve runs until ctx is cancelled, then shuts down gracefully.
-func (s *Server) Serve(ctx context.Context, addr string) error {
-	srv := &http.Server{Addr: addr, Handler: s.mux, ReadHeaderTimeout: 10 * time.Second}
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.ListenAndServe() }()
-	select {
-	case err := <-errCh:
-		return err
-	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return srv.Shutdown(shutdown)
+// InternalHandler serves the service-to-service API.
+func (s *Server) InternalHandler() http.Handler { return s.internal }
+
+// Serve runs the public listener on addr and, when an internal token is
+// configured and internalAddr is set, the internal listener, until ctx
+// is cancelled; then it shuts both down gracefully.
+func (s *Server) Serve(ctx context.Context, addr, internalAddr string) error {
+	servers := []*http.Server{{Addr: addr, Handler: s.mux, ReadHeaderTimeout: 10 * time.Second}}
+	if s.internalToken != "" && internalAddr != "" {
+		servers = append(servers, &http.Server{Addr: internalAddr, Handler: s.internal, ReadHeaderTimeout: 10 * time.Second})
 	}
+	errCh := make(chan error, len(servers))
+	for _, srv := range servers {
+		go func() { errCh <- srv.ListenAndServe() }()
+	}
+	var err error
+	select {
+	case err = <-errCh:
+	case <-ctx.Done():
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, srv := range servers {
+		if serr := srv.Shutdown(shutdown); err == nil {
+			err = serr
+		}
+	}
+	return err
 }
 
 // ---- responses ----
@@ -630,6 +655,54 @@ func (s *Server) removeMember(w http.ResponseWriter, r *http.Request, c token.Cl
 		internalError(w, r, err)
 	default:
 		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// ---- internal (service-to-service) ----
+
+func (s *Server) requireInternal(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if s.internalToken == "" || !ok || subtle.ConstantTimeCompare([]byte(raw), []byte(s.internalToken)) != 1 {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "")
+			return
+		}
+		next(w, r)
+	}
+}
+
+type ownerRequest struct {
+	Email string `json:"email"`
+}
+
+// bootstrapOwner makes an existing account the first owner of a garage
+// the garage service has just created.
+func (s *Server) bootstrapOwner(w http.ResponseWriter, r *http.Request) {
+	garageID, err := uuid.Parse(r.PathValue("garage"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid garage id")
+		return
+	}
+	var req ownerRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	account, err := s.store.AccountByEmail(r.Context(), req.Email)
+	if errors.Is(err, ErrNotFound) || (err == nil && account.DisabledAt != nil) {
+		writeError(w, http.StatusNotFound, "account_not_found", "no active account with that email")
+		return
+	}
+	if err != nil {
+		internalError(w, r, err)
+		return
+	}
+	switch err := s.store.BootstrapOwner(r.Context(), account.ID, garageID); {
+	case errors.Is(err, ErrGarageHasMembers):
+		writeError(w, http.StatusConflict, "garage_has_members", "")
+	case err != nil:
+		internalError(w, r, err)
+	default:
+		writeJSON(w, http.StatusCreated, map[string]any{"account_id": account.ID, "display_name": account.DisplayName})
 	}
 }
 

@@ -471,3 +471,61 @@ func TestHTTPChangePassword(t *testing.T) {
 		t.Fatalf("login with new password: %d", code)
 	}
 }
+
+func TestHTTPInternalBootstrapOwner(t *testing.T) {
+	h := newHarness(t, Config{InternalToken: "internal-secret"})
+	server, _ := NewServer(Config{Store: h.store, Signer: token.NewSigner(func() ed25519.PrivateKey { _, k, _ := ed25519.GenerateKey(rand.Reader); return k }()), InternalToken: "internal-secret"})
+	internal := httptest.NewServer(server.InternalHandler())
+	defer internal.Close()
+	a := mustAccount(t, h.store, "founder@g.example")
+	garage := uuid.New()
+	post := func(path, bearer string, body any) int {
+		var buf bytes.Buffer
+		json.NewEncoder(&buf).Encode(body)
+		req, _ := http.NewRequest("POST", internal.URL+path, &buf)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	path := "/internal/v1/garages/" + garage.String() + "/owner"
+	if code := post(path, "", ownerRequest{a.Email}); code != 401 {
+		t.Fatalf("no token: %d", code)
+	}
+	if code := post(path, "wrong", ownerRequest{a.Email}); code != 401 {
+		t.Fatalf("wrong token: %d", code)
+	}
+	if code := post(path, "internal-secret", ownerRequest{"ghost@g.example"}); code != 404 {
+		t.Fatalf("unknown account: %d", code)
+	}
+	if code := post(path, "internal-secret", ownerRequest{a.Email}); code != 201 {
+		t.Fatalf("bootstrap: %d", code)
+	}
+	if m, err := h.store.Membership(context.Background(), a.ID, garage); err != nil || m.Role != "owner" {
+		t.Fatalf("membership: %+v %v", m, err)
+	}
+	other := mustAccount(t, h.store, "intruder@g.example")
+	if code := post(path, "internal-secret", ownerRequest{other.Email}); code != 409 {
+		t.Fatalf("takeover of existing garage: %d", code)
+	}
+	// The internal route is not on the public handler.
+	if code := h.do("POST", path, "internal-secret", ownerRequest{a.Email}, nil); code != 404 {
+		t.Fatalf("internal route exposed publicly: %d", code)
+	}
+	// Disabled when no token is configured.
+	noToken, _ := NewServer(Config{Store: h.store, Signer: server.signer})
+	off := httptest.NewServer(noToken.InternalHandler())
+	defer off.Close()
+	req, _ := http.NewRequest("POST", off.URL+path, strings.NewReader(`{"email":"x@y.z"}`))
+	req.Header.Set("Authorization", "Bearer ")
+	resp, _ := http.DefaultClient.Do(req)
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("empty token accepted: %d", resp.StatusCode)
+	}
+}

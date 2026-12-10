@@ -37,6 +37,21 @@ manager can't keep using that window to change members.
 | `GET /.well-known/jwks.json` | none | Public keys for verifying access tokens |
 | `GET /healthz` | none | Checks the database |
 
+### Internal API
+
+Served on a second port (`--internal-addr`, default `:8081`) that is never
+published outside the Docker network. Every call needs
+`Authorization: Bearer $FREEBEAMER_INTERNAL_TOKEN`. Without a token the
+internal port isn't opened.
+
+| Method and path | Purpose |
+|---|---|
+| `POST /internal/v1/garages/{garage}/owner` | `{email}`: make an existing account the first owner of a new garage. `409` if the garage already has or had members. Used by the garage service when it creates a garage. |
+
+Other services verify access tokens with `token.NewRemoteVerifier(".../.well-known/jwks.json")`.
+It caches the keys, refetches on an unknown key ID (at most every 30 seconds)
+and at least every 10 minutes, and keeps the old keys during an accounts outage.
+
 Nobody can grant a role above their own, or change or remove someone who
 outranks them. A garage always keeps at least one active owner. Passwords
 are 12–256 characters, hashed with argon2id.
@@ -55,12 +70,11 @@ This starts `freebeamer-postgres` (one database and one role each for
 accounts, garage and vehicles; not exposed outside the Docker network) and
 `freebeamer-accounts` on `127.0.0.1:8096`. The schema is migrated on start.
 
-Garages don't exist as records until phase 2, so the first owner is set up
-with the CLI inside the container:
+Create the first account with the CLI, then create its garage with the
+garage service, which makes that account the owner:
 
 ```sh
 docker exec -i freebeamer-accounts /app/freebeamer-accounts account create --email owner@example.com --name "Owner" <<< 'a-long-password'
-docker exec freebeamer-accounts /app/freebeamer-accounts membership grant --email owner@example.com --garage "$(uuidgen)" --role owner
 ```
 
 ## Tests

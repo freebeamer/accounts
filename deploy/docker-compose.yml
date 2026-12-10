@@ -37,6 +37,8 @@ services:
     environment:
       FREEBEAMER_ACCOUNTS_DATABASE_URL: postgres://accounts:${FREEBEAMER_ACCOUNTS_DB_PASSWORD}@freebeamer-postgres:5432/accounts?sslmode=disable
       FREEBEAMER_ACCOUNTS_SIGNING_KEY_FILE: /run/secrets/accounts_signing_key
+      # Internal API on :8081, reachable only on the freebeamer network.
+      FREEBEAMER_INTERNAL_TOKEN: ${FREEBEAMER_INTERNAL_TOKEN}
     secrets:
       - accounts_signing_key
     networks:

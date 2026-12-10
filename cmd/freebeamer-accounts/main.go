@@ -36,6 +36,7 @@ const usage = `freebeamer-accounts: FreeBeamer accounts, logins and rights
 Usage:
   freebeamer-accounts serve [--addr HOST:PORT] [--database-url URL] [--signing-key PATH]
                             [--access-ttl D] [--refresh-ttl D] [--allow-registration] [--trust-proxy]
+                            [--internal-addr HOST:PORT] [--internal-token TOKEN]
   freebeamer-accounts migrate [--database-url URL]
   freebeamer-accounts keygen --out PATH
   freebeamer-accounts account create --email EMAIL --name NAME [--database-url URL]   (password on stdin)
@@ -46,6 +47,7 @@ Usage:
 Roles: owner, manager, technician, viewer.
 --database-url defaults to $FREEBEAMER_ACCOUNTS_DATABASE_URL.
 --signing-key defaults to $FREEBEAMER_ACCOUNTS_SIGNING_KEY_FILE.
+--internal-token defaults to $FREEBEAMER_INTERNAL_TOKEN.
 `
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -105,6 +107,8 @@ func serve(args []string, stdout, stderr io.Writer) error {
 	refreshTTL := set.Duration("refresh-ttl", 30*24*time.Hour, "refresh token lifetime")
 	allowRegistration := set.Bool("allow-registration", false, "enable open self-registration at POST /v1/register")
 	trustProxy := set.Bool("trust-proxy", false, "take the client IP from X-Real-IP (only behind the nginx proxy)")
+	internalAddr := set.String("internal-addr", ":8081", "address for the service-to-service API (never publish it)")
+	internalToken := set.String("internal-token", os.Getenv("FREEBEAMER_INTERNAL_TOKEN"), "shared secret for the service-to-service API (defaults to $FREEBEAMER_INTERNAL_TOKEN; empty disables it)")
 	if err := set.Parse(args); err != nil {
 		return err
 	}
@@ -126,12 +130,16 @@ func serve(args []string, stdout, stderr io.Writer) error {
 		Store: store, Signer: token.NewSigner(key),
 		AccessTTL: *accessTTL, RefreshTTL: *refreshTTL,
 		AllowRegistration: *allowRegistration, TrustProxy: *trustProxy,
+		InternalToken: *internalToken,
 	})
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "freebeamer-accounts: listening on %s (key %s)\n", *addr, token.KeyID(key.Public().(ed25519.PublicKey)))
-	if err := server.Serve(ctx, *addr); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if *internalToken != "" {
+		fmt.Fprintf(stdout, "freebeamer-accounts: internal API on %s\n", *internalAddr)
+	}
+	if err := server.Serve(ctx, *addr, *internalAddr); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil

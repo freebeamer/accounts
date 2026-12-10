@@ -14,14 +14,15 @@ import (
 )
 
 var (
-	ErrNotFound        = errors.New("accounts: not found")
-	ErrEmailTaken      = errors.New("accounts: email already registered")
-	ErrUnknownRole     = errors.New("accounts: unknown role")
-	ErrLastOwner       = errors.New("accounts: a garage must keep at least one owner")
-	ErrSessionInvalid  = errors.New("accounts: login session invalid, expired or revoked")
-	ErrAccountDisabled = errors.New("accounts: account disabled")
-	ErrInvalidEmail    = errors.New("accounts: invalid email")
-	ErrInvalidName     = errors.New("accounts: display name required")
+	ErrNotFound         = errors.New("accounts: not found")
+	ErrEmailTaken       = errors.New("accounts: email already registered")
+	ErrUnknownRole      = errors.New("accounts: unknown role")
+	ErrLastOwner        = errors.New("accounts: a garage must keep at least one owner")
+	ErrSessionInvalid   = errors.New("accounts: login session invalid, expired or revoked")
+	ErrAccountDisabled  = errors.New("accounts: account disabled")
+	ErrInvalidEmail     = errors.New("accounts: invalid email")
+	ErrInvalidName      = errors.New("accounts: display name required")
+	ErrGarageHasMembers = errors.New("accounts: garage already has members")
 )
 
 type Account struct {
@@ -278,6 +279,27 @@ func (s *Store) GrantMembership(ctx context.Context, accountID, garageID uuid.UU
 			return revokeSessions(ctx, tx, `account_id = $1 AND garage_id = $2`, accountID, garageID)
 		}
 		return nil
+	})
+}
+
+// BootstrapOwner makes the account the first owner of a new garage. It
+// refuses if the garage has ever had a membership, so the internal API
+// can't be used to take over an existing garage.
+func (s *Store) BootstrapOwner(ctx context.Context, accountID, garageID uuid.UUID) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockGarage(ctx, tx, garageID); err != nil {
+			return err
+		}
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM memberships WHERE garage_id = $1)`, garageID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return ErrGarageHasMembers
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO memberships (account_id, garage_id, role_id, created_at) VALUES ($1,$2,'owner',$3)`,
+			accountID, garageID, now())
+		return err
 	})
 }
 
