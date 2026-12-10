@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,23 +14,18 @@ import (
 
 var (
 	ErrNotFound         = errors.New("accounts: not found")
-	ErrEmailTaken       = errors.New("accounts: email already registered")
 	ErrUnknownRole      = errors.New("accounts: unknown role")
 	ErrLastOwner        = errors.New("accounts: a garage must keep at least one owner")
-	ErrSessionInvalid   = errors.New("accounts: login session invalid, expired or revoked")
-	ErrAccountDisabled  = errors.New("accounts: account disabled")
-	ErrInvalidEmail     = errors.New("accounts: invalid email")
-	ErrInvalidName      = errors.New("accounts: display name required")
 	ErrGarageHasMembers = errors.New("accounts: garage already has members")
 )
 
+// Account is one person, identified by their auth tuner ID. Username is
+// empty until they first sign in.
 type Account struct {
-	ID           uuid.UUID  `json:"id"`
-	Email        string     `json:"email"`
-	DisplayName  string     `json:"display_name"`
-	PasswordHash string     `json:"-"`
-	CreatedAt    time.Time  `json:"created_at"`
-	DisabledAt   *time.Time `json:"disabled_at,omitempty"`
+	ID         uuid.UUID  `json:"id"`
+	Username   string     `json:"username,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
 }
 
 // Membership is an account's active role in one garage, with the rights
@@ -46,105 +40,69 @@ type Membership struct {
 
 // Member is one row of a garage's member list.
 type Member struct {
-	AccountID   uuid.UUID `json:"account_id"`
-	Email       string    `json:"email"`
-	DisplayName string    `json:"display_name"`
-	Role        string    `json:"role"`
-	Since       time.Time `json:"since"`
+	AccountID uuid.UUID `json:"account_id"`
+	Username  string    `json:"username,omitempty"`
+	Role      string    `json:"role"`
+	Since     time.Time `json:"since"`
 }
 
-type LoginSession struct {
-	AccountID uuid.UUID
-	GarageID  uuid.UUID
-	ExpiresAt time.Time
-}
-
-// Store is the accounts database. Every method that removes access
-// (disable, password change, membership revoke) also revokes the
-// affected login sessions in the same transaction.
+// Store is the accounts database: accounts, memberships and roles.
+// Sessions and passwords are the auth service's.
 type Store struct{ pool *pgxpool.Pool }
 
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
-// NormalizeEmail trims and lower-cases; it is how emails are stored and
-// looked up.
-func NormalizeEmail(email string) (string, error) {
-	email = strings.ToLower(strings.TrimSpace(email))
-	at := strings.LastIndexByte(email, '@')
-	if len(email) > 254 || at < 1 || at == len(email)-1 || strings.ContainsAny(email, " \t\r\n") {
-		return "", ErrInvalidEmail
-	}
-	return email, nil
-}
-
-func (s *Store) CreateAccount(ctx context.Context, email, displayName, passwordHash string) (Account, error) {
-	email, err := NormalizeEmail(email)
-	if err != nil {
-		return Account{}, err
-	}
-	displayName = strings.TrimSpace(displayName)
-	if displayName == "" || len(displayName) > 200 {
-		return Account{}, ErrInvalidName
-	}
-	a := Account{ID: uuid.New(), Email: email, DisplayName: displayName, PasswordHash: passwordHash, CreatedAt: now()}
-	_, err = s.pool.Exec(ctx, `INSERT INTO accounts (id, email, display_name, password_hash, created_at) VALUES ($1,$2,$3,$4,$5)`,
-		a.ID, a.Email, a.DisplayName, a.PasswordHash, a.CreatedAt)
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-		return Account{}, ErrEmailTaken
-	}
-	return a, err
-}
-
-const accountColumns = `id, email, display_name, password_hash, created_at, disabled_at`
+const accountColumns = `id, COALESCE(username, ''), created_at, last_seen_at`
 
 func scanAccount(row pgx.Row) (Account, error) {
 	var a Account
-	err := row.Scan(&a.ID, &a.Email, &a.DisplayName, &a.PasswordHash, &a.CreatedAt, &a.DisabledAt)
+	err := row.Scan(&a.ID, &a.Username, &a.CreatedAt, &a.LastSeenAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Account{}, ErrNotFound
 	}
 	return a, err
 }
 
-func (s *Store) AccountByEmail(ctx context.Context, email string) (Account, error) {
-	email, err := NormalizeEmail(email)
-	if err != nil {
-		return Account{}, ErrNotFound
-	}
-	return scanAccount(s.pool.QueryRow(ctx, `SELECT `+accountColumns+` FROM accounts WHERE email = $1`, email))
+// SeenAccount records a successful sign-in: it creates the account if
+// it's new and stores the username auth reported. Auth never reuses a
+// username, but if one somehow arrives that another account holds, the
+// other account's (now stale) copy is cleared first.
+func (s *Store) SeenAccount(ctx context.Context, id uuid.UUID, username string) (Account, error) {
+	var a Account
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		t := now()
+		if _, err := tx.Exec(ctx, `UPDATE accounts SET username = NULL WHERE username = $1 AND id <> $2`, username, id); err != nil {
+			return err
+		}
+		var err error
+		a, err = scanAccount(tx.QueryRow(ctx, `
+			INSERT INTO accounts (id, username, created_at, last_seen_at) VALUES ($1, $2, $3, $3)
+			ON CONFLICT (id) DO UPDATE SET username = EXCLUDED.username, last_seen_at = EXCLUDED.last_seen_at
+			RETURNING `+accountColumns, id, username, t))
+		return err
+	})
+	return a, err
+}
+
+// ensureAccount creates an account row for a tuner ID that hasn't
+// signed in yet, so it can be given a membership in advance.
+func ensureAccount(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	_, err := tx.Exec(ctx, `INSERT INTO accounts (id, created_at) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, id, now())
+	return err
+}
+
+// CreatePendingAccount creates the account row for a tuner ID that
+// hasn't signed in yet. It does nothing if the account exists.
+func (s *Store) CreatePendingAccount(ctx context.Context, id uuid.UUID) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error { return ensureAccount(ctx, tx, id) })
 }
 
 func (s *Store) AccountByID(ctx context.Context, id uuid.UUID) (Account, error) {
 	return scanAccount(s.pool.QueryRow(ctx, `SELECT `+accountColumns+` FROM accounts WHERE id = $1`, id))
 }
 
-// SetPassword replaces the hash and signs the account out everywhere.
-func (s *Store) SetPassword(ctx context.Context, id uuid.UUID, hash string) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE accounts SET password_hash = $2 WHERE id = $1`, id, hash)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return ErrNotFound
-		}
-		return revokeSessions(ctx, tx, `account_id = $1`, id)
-	})
-}
-
-// DisableAccount blocks login and refresh and revokes every session.
-func (s *Store) DisableAccount(ctx context.Context, id uuid.UUID) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE accounts SET disabled_at = COALESCE(disabled_at, $2) WHERE id = $1`, id, now())
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return ErrNotFound
-		}
-		return revokeSessions(ctx, tx, `account_id = $1`, id)
-	})
+func (s *Store) AccountByUsername(ctx context.Context, username string) (Account, error) {
+	return scanAccount(s.pool.QueryRow(ctx, `SELECT `+accountColumns+` FROM accounts WHERE username = $1`, username))
 }
 
 const membershipQuery = `
@@ -198,16 +156,16 @@ func (s *Store) RoleRank(ctx context.Context, role string) (int, error) {
 
 func (s *Store) ListMembers(ctx context.Context, garageID uuid.UUID) ([]Member, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT a.id, a.email, a.display_name, m.role_id, m.created_at
+		SELECT a.id, COALESCE(a.username, ''), m.role_id, m.created_at
 		FROM memberships m JOIN accounts a ON a.id = m.account_id
-		WHERE m.garage_id = $1 AND m.revoked_at IS NULL AND a.disabled_at IS NULL
-		ORDER BY a.display_name, a.email`, garageID)
+		WHERE m.garage_id = $1 AND m.revoked_at IS NULL
+		ORDER BY a.username NULLS LAST, a.id`, garageID)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Member, error) {
 		var m Member
-		err := row.Scan(&m.AccountID, &m.Email, &m.DisplayName, &m.Role, &m.Since)
+		err := row.Scan(&m.AccountID, &m.Username, &m.Role, &m.Since)
 		return m, err
 	})
 }
@@ -222,16 +180,15 @@ func lockGarage(ctx context.Context, tx pgx.Tx, garageID uuid.UUID) error {
 func otherOwners(ctx context.Context, tx pgx.Tx, garageID, accountID uuid.UUID) (int, error) {
 	var n int
 	err := tx.QueryRow(ctx, `
-		SELECT count(*) FROM memberships m JOIN accounts a ON a.id = m.account_id
-		WHERE m.garage_id = $1 AND m.account_id <> $2 AND m.role_id = 'owner'
-		  AND m.revoked_at IS NULL AND a.disabled_at IS NULL`, garageID, accountID).Scan(&n)
+		SELECT count(*) FROM memberships
+		WHERE garage_id = $1 AND account_id <> $2 AND role_id = 'owner' AND revoked_at IS NULL`,
+		garageID, accountID).Scan(&n)
 	return n, err
 }
 
 // GrantMembership adds the account to the garage with role, or changes
-// its role. Demoting the last owner is refused. A role change revokes
-// the account's sessions for that garage so new rights take effect at
-// the next login rather than lingering in refresh tokens.
+// its role. Demoting the last owner is refused. The account must exist
+// (have signed in, or been set up as an owner).
 func (s *Store) GrantMembership(ctx context.Context, accountID, garageID uuid.UUID, role string, by *uuid.UUID) error {
 	if _, err := s.RoleRank(ctx, role); err != nil {
 		return err
@@ -272,21 +229,16 @@ func (s *Store) GrantMembership(ctx context.Context, accountID, garageID uuid.UU
 		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
 			return ErrNotFound
 		}
-		if err != nil {
-			return err
-		}
-		if current != "" {
-			return revokeSessions(ctx, tx, `account_id = $1 AND garage_id = $2`, accountID, garageID)
-		}
-		return nil
+		return err
 	})
 }
 
-// BootstrapOwner makes the account the first owner of a new garage. It
-// refuses if the garage has ever had a membership, so the internal API
-// can't be used to take over an existing garage.
-func (s *Store) BootstrapOwner(ctx context.Context, accountID, garageID uuid.UUID) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+// BootstrapOwner makes the tuner the first owner of a new garage,
+// creating its account row if it has never signed in. It refuses if the
+// garage has ever had a membership, so the internal API can't be used
+// to take over an existing garage.
+func (s *Store) BootstrapOwner(ctx context.Context, accountID, garageID uuid.UUID) (Account, error) {
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if err := lockGarage(ctx, tx, garageID); err != nil {
 			return err
 		}
@@ -297,14 +249,22 @@ func (s *Store) BootstrapOwner(ctx context.Context, accountID, garageID uuid.UUI
 		if exists {
 			return ErrGarageHasMembers
 		}
+		if err := ensureAccount(ctx, tx, accountID); err != nil {
+			return err
+		}
 		_, err := tx.Exec(ctx, `INSERT INTO memberships (account_id, garage_id, role_id, created_at) VALUES ($1,$2,'owner',$3)`,
 			accountID, garageID, now())
 		return err
 	})
+	if err != nil {
+		return Account{}, err
+	}
+	return s.AccountByID(ctx, accountID)
 }
 
-// RevokeMembership removes the account from the garage and signs it out
-// of that garage. Removing the last owner is refused.
+// RevokeMembership removes the account from the garage. Removing the
+// last owner is refused. Access tokens already issued for that garage
+// expire within their lifetime; no new ones are issued.
 func (s *Store) RevokeMembership(ctx context.Context, accountID, garageID uuid.UUID) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if err := lockGarage(ctx, tx, garageID); err != nil {
@@ -328,55 +288,11 @@ func (s *Store) RevokeMembership(ctx context.Context, accountID, garageID uuid.U
 				return ErrLastOwner
 			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE memberships SET revoked_at=$3 WHERE account_id=$1 AND garage_id=$2`,
-			accountID, garageID, now()); err != nil {
-			return err
-		}
-		return revokeSessions(ctx, tx, `account_id = $1 AND garage_id = $2`, accountID, garageID)
-	})
-}
-
-func (s *Store) CreateLoginSession(ctx context.Context, tokenHash string, accountID, garageID uuid.UUID, expiresAt time.Time) error {
-	_, err := s.pool.Exec(ctx, `INSERT INTO login_sessions (token_hash, account_id, garage_id, issued_at, expires_at) VALUES ($1,$2,$3,$4,$5)`,
-		tokenHash, accountID, garageID, now(), expiresAt)
-	return err
-}
-
-// RotateLoginSession atomically revokes the session behind oldHash and
-// issues newHash for the same account and garage. A refresh token can
-// therefore be used once; a replay of a used token fails.
-func (s *Store) RotateLoginSession(ctx context.Context, oldHash, newHash string, expiresAt time.Time) (LoginSession, error) {
-	var ls LoginSession
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `
-			UPDATE login_sessions SET revoked_at = $2
-			WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > $2
-			RETURNING account_id, garage_id`, oldHash, now()).Scan(&ls.AccountID, &ls.GarageID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrSessionInvalid
-		}
-		if err != nil {
-			return err
-		}
-		ls.ExpiresAt = expiresAt
-		_, err = tx.Exec(ctx, `INSERT INTO login_sessions (token_hash, account_id, garage_id, issued_at, expires_at) VALUES ($1,$2,$3,$4,$5)`,
-			newHash, ls.AccountID, ls.GarageID, now(), expiresAt)
+		_, err = tx.Exec(ctx, `UPDATE memberships SET revoked_at=$3 WHERE account_id=$1 AND garage_id=$2`, accountID, garageID, now())
 		return err
 	})
-	return ls, err
 }
 
-// RevokeLoginSession is idempotent: revoking an unknown or already
-// revoked token succeeds, so logout can't be used to probe tokens.
-func (s *Store) RevokeLoginSession(ctx context.Context, tokenHash string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE login_sessions SET revoked_at = $2 WHERE token_hash = $1 AND revoked_at IS NULL`, tokenHash, now())
-	return err
-}
-
-func revokeSessions(ctx context.Context, tx pgx.Tx, where string, args ...any) error {
-	args = append(args, now())
-	_, err := tx.Exec(ctx, fmt.Sprintf(`UPDATE login_sessions SET revoked_at = $%d WHERE revoked_at IS NULL AND %s`, len(args), where), args...)
-	return err
-}
+func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 
 func now() time.Time { return time.Now().UTC().Truncate(time.Microsecond) }

@@ -2,16 +2,11 @@ package accounts
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -21,20 +16,16 @@ import (
 )
 
 type Config struct {
-	Store  *Store
+	Store *Store
+	// Auth resolves the auth-service session a client presents when it
+	// asks for an access token.
+	Auth   Authenticator
 	Signer *token.Signer
-	// AccessTTL defaults to 15 minutes. Revoking access takes effect
-	// for refresh at once, but an access token already issued stays
-	// valid until it expires; keep this short.
+	// AccessTTL defaults to 15 minutes. A token never outlives the auth
+	// session it was exchanged from. Removing someone from a garage stops
+	// new tokens at once; a token already issued stays valid until it
+	// expires, so keep this short.
 	AccessTTL time.Duration
-	// RefreshTTL defaults to 30 days.
-	RefreshTTL time.Duration
-	// AllowRegistration enables POST /v1/register. Off by default:
-	// accounts are then created with the CLI.
-	AllowRegistration bool
-	// TrustProxy takes the client IP from X-Real-IP (set by the nginx
-	// in front of the service) for login rate limiting.
-	TrustProxy bool
 	// InternalToken authorizes the service-to-service API, which is
 	// served on its own listener that is never published outside the
 	// Docker network. Empty disables the internal API.
@@ -42,50 +33,40 @@ type Config struct {
 }
 
 type Server struct {
-	store             *Store
-	signer            *token.Signer
-	verifier          *token.Verifier
-	accessTTL         time.Duration
-	refreshTTL        time.Duration
-	allowRegistration bool
-	trustProxy        bool
-	limiter           *limiter
-	mux               *http.ServeMux
-	internal          *http.ServeMux
-	internalToken     string
+	store         *Store
+	auth          Authenticator
+	signer        *token.Signer
+	verifier      *token.Verifier
+	accessTTL     time.Duration
+	internalToken string
+	mux           *http.ServeMux
+	internal      *http.ServeMux
 }
 
 func NewServer(cfg Config) (*Server, error) {
-	if cfg.Store == nil || cfg.Signer == nil {
-		return nil, errors.New("accounts: store and signer are required")
+	if cfg.Store == nil || cfg.Signer == nil || cfg.Auth == nil {
+		return nil, errors.New("accounts: store, auth and signer are required")
 	}
 	s := &Server{
-		store:             cfg.Store,
-		signer:            cfg.Signer,
-		verifier:          token.NewVerifier(cfg.Signer.Public()),
-		accessTTL:         orDefault(cfg.AccessTTL, 15*time.Minute),
-		refreshTTL:        orDefault(cfg.RefreshTTL, 30*24*time.Hour),
-		allowRegistration: cfg.AllowRegistration,
-		trustProxy:        cfg.TrustProxy,
-		limiter:           newLimiter(15*time.Minute, 10, 50),
-		mux:               http.NewServeMux(),
-		internal:          http.NewServeMux(),
-		internalToken:     cfg.InternalToken,
+		store:         cfg.Store,
+		auth:          cfg.Auth,
+		signer:        cfg.Signer,
+		verifier:      token.NewVerifier(cfg.Signer.Public()),
+		accessTTL:     orDefault(cfg.AccessTTL, 15*time.Minute),
+		internalToken: cfg.InternalToken,
+		mux:           http.NewServeMux(),
+		internal:      http.NewServeMux(),
 	}
-	s.internal.HandleFunc("POST /internal/v1/garages/{garage}/owner", s.requireInternal(s.bootstrapOwner))
 	m := s.mux
 	m.HandleFunc("GET /healthz", s.healthz)
 	m.HandleFunc("GET /.well-known/jwks.json", s.jwks)
-	m.HandleFunc("POST /v1/register", s.register)
-	m.HandleFunc("POST /v1/auth/login", s.login)
-	m.HandleFunc("POST /v1/auth/refresh", s.refresh)
-	m.HandleFunc("POST /v1/auth/logout", s.logout)
+	m.HandleFunc("POST /v1/tokens", s.exchange)
 	m.HandleFunc("GET /v1/me", s.authed(s.me))
-	m.HandleFunc("PUT /v1/me/password", s.authed(s.changePassword))
 	m.HandleFunc("GET /v1/garages/{garage}/members", s.authed(s.listMembers))
 	m.HandleFunc("POST /v1/garages/{garage}/members", s.authed(s.addMember))
 	m.HandleFunc("PUT /v1/garages/{garage}/members/{account}", s.authed(s.changeMember))
 	m.HandleFunc("DELETE /v1/garages/{garage}/members/{account}", s.authed(s.removeMember))
+	s.internal.HandleFunc("POST /internal/v1/garages/{garage}/owner", s.requireInternal(s.bootstrapOwner))
 	return s, nil
 }
 
@@ -144,10 +125,11 @@ func internalError(w http.ResponseWriter, r *http.Request, err error) {
 	writeError(w, http.StatusInternalServerError, "internal", "")
 }
 
+// decode reads a JSON body; an empty body decodes as {}.
 func decode(w http.ResponseWriter, r *http.Request, into any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(into); err != nil {
+	if err := dec.Decode(into); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return false
 	}
@@ -158,10 +140,18 @@ func decode(w http.ResponseWriter, r *http.Request, into any) bool {
 	return true
 }
 
+func bearer(r *http.Request) string {
+	raw, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if raw == r.Header.Get("Authorization") {
+		return ""
+	}
+	return raw
+}
+
 // ---- public endpoints ----
 
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.pool.Ping(r.Context()); err != nil {
+	if err := s.store.Ping(r.Context()); err != nil {
 		writeError(w, http.StatusServiceUnavailable, "database_unavailable", "")
 		return
 	}
@@ -174,48 +164,7 @@ func (s *Server) jwks(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(token.JWKS{Keys: []token.JWK{token.PublicJWK(s.signer.Public())}})
 }
 
-type registerRequest struct {
-	Email       string `json:"email"`
-	DisplayName string `json:"display_name"`
-	Password    string `json:"password"`
-}
-
-func (s *Server) register(w http.ResponseWriter, r *http.Request) {
-	if !s.allowRegistration {
-		http.NotFound(w, r)
-		return
-	}
-	var req registerRequest
-	if !decode(w, r, &req) {
-		return
-	}
-	account, err := s.createAccount(r.Context(), req)
-	switch {
-	case errors.Is(err, ErrWeakPassword), errors.Is(err, ErrInvalidEmail), errors.Is(err, ErrInvalidName):
-		writeError(w, http.StatusBadRequest, "invalid", err.Error())
-	case errors.Is(err, ErrEmailTaken):
-		writeError(w, http.StatusConflict, "email_taken", "")
-	case err != nil:
-		internalError(w, r, err)
-	default:
-		writeJSON(w, http.StatusCreated, account)
-	}
-}
-
-func (s *Server) createAccount(ctx context.Context, req registerRequest) (Account, error) {
-	if _, err := NormalizeEmail(req.Email); err != nil {
-		return Account{}, err
-	}
-	hash, err := HashPassword(req.Password)
-	if err != nil {
-		return Account{}, err
-	}
-	return s.store.CreateAccount(ctx, req.Email, req.DisplayName, hash)
-}
-
-type loginRequest struct {
-	Email    string     `json:"email"`
-	Password string     `json:"password"`
+type exchangeRequest struct {
 	GarageID *uuid.UUID `json:"garage_id,omitempty"`
 }
 
@@ -225,50 +174,46 @@ type garageChoice struct {
 }
 
 type tokenResponse struct {
-	AccessToken      string    `json:"access_token"`
-	TokenType        string    `json:"token_type"`
-	ExpiresIn        int       `json:"expires_in"`
-	RefreshToken     string    `json:"refresh_token"`
-	RefreshExpiresAt time.Time `json:"refresh_expires_at"`
-	Account          Account   `json:"account"`
-	GarageID         uuid.UUID `json:"garage_id"`
-	Role             string    `json:"role"`
-	Rights           []string  `json:"rights"`
+	AccessToken string    `json:"access_token"`
+	TokenType   string    `json:"token_type"`
+	ExpiresIn   int       `json:"expires_in"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	Account     Account   `json:"account"`
+	GarageID    uuid.UUID `json:"garage_id"`
+	Role        string    `json:"role"`
+	Rights      []string  `json:"rights"`
 }
 
-func (s *Server) login(w http.ResponseWriter, r *http.Request) {
-	var req loginRequest
+// exchange turns an auth-service session (Authorization: Bearer <auth
+// session token>) into a short-lived access token for one garage. Each
+// call asks auth whether the session is still valid, so logging out at
+// auth or revoking the tuner stops new tokens immediately. Clients call
+// it again before the access token expires.
+func (s *Server) exchange(w http.ResponseWriter, r *http.Request) {
+	session := bearer(r)
+	if session == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "send the auth session token as a bearer token")
+		return
+	}
+	var req exchangeRequest
 	if !decode(w, r, &req) {
 		return
 	}
-	email, _ := NormalizeEmail(req.Email)
-	ip := s.clientIP(r)
-	if !s.limiter.allow(email, ip) {
-		w.Header().Set("Retry-After", "900")
-		writeError(w, http.StatusTooManyRequests, "too_many_attempts", "too many failed logins; try again later")
+	identity, err := s.auth.Introspect(r.Context(), session)
+	switch {
+	case errors.Is(err, ErrUnauthenticated):
+		writeError(w, http.StatusUnauthorized, "invalid_session", "auth session is invalid or expired; log in again")
+		return
+	case err != nil:
+		log.Printf("accounts: introspect: %v", err)
+		writeError(w, http.StatusServiceUnavailable, "auth_unavailable", "")
 		return
 	}
-	account, err := s.store.AccountByEmail(r.Context(), req.Email)
-	if err != nil && !errors.Is(err, ErrNotFound) {
+	account, err := s.store.SeenAccount(r.Context(), identity.TunerID, identity.Username)
+	if err != nil {
 		internalError(w, r, err)
 		return
 	}
-	hash := dummyHash
-	if err == nil {
-		hash = account.PasswordHash
-	}
-	ok, verr := VerifyPassword(hash, req.Password)
-	if verr != nil {
-		internalError(w, r, verr)
-		return
-	}
-	if err != nil || !ok || account.DisabledAt != nil {
-		s.limiter.fail(email, ip)
-		writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid email or password")
-		return
-	}
-	s.limiter.reset(email)
-
 	memberships, err := s.store.Memberships(r.Context(), account.ID)
 	if err != nil {
 		internalError(w, r, err)
@@ -300,77 +245,19 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	refresh, refreshHash, err := newRefreshToken()
-	if err != nil {
-		internalError(w, r, err)
-		return
-	}
-	expires := now().Add(s.refreshTTL)
-	if err := s.store.CreateLoginSession(r.Context(), refreshHash, account.ID, chosen.GarageID, expires); err != nil {
-		internalError(w, r, err)
-		return
-	}
-	s.issue(w, r, account, *chosen, refresh, expires)
-}
-
-type refreshRequest struct {
-	RefreshToken string `json:"refresh_token"`
-}
-
-func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
-	var req refreshRequest
-	if !decode(w, r, &req) {
-		return
-	}
-	refresh, newHash, err := newRefreshToken()
-	if err != nil {
-		internalError(w, r, err)
-		return
-	}
-	expires := now().Add(s.refreshTTL)
-	session, err := s.store.RotateLoginSession(r.Context(), hashToken(req.RefreshToken), newHash, expires)
-	if errors.Is(err, ErrSessionInvalid) {
-		writeError(w, http.StatusUnauthorized, "invalid_refresh_token", "")
-		return
-	}
-	if err != nil {
-		internalError(w, r, err)
-		return
-	}
-	// Rights are re-read on every refresh, so role changes and removals
-	// apply within one access-token lifetime.
-	account, err := s.store.AccountByID(r.Context(), session.AccountID)
-	if err == nil && account.DisabledAt != nil {
-		err = ErrAccountDisabled
-	}
-	var membership Membership
-	if err == nil {
-		membership, err = s.store.Membership(r.Context(), session.AccountID, session.GarageID)
-	}
-	if err != nil {
-		if rerr := s.store.RevokeLoginSession(r.Context(), newHash); rerr != nil {
-			log.Printf("accounts: revoke after failed refresh: %v", rerr)
-		}
-		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrAccountDisabled) {
-			writeError(w, http.StatusUnauthorized, "invalid_refresh_token", "")
-			return
-		}
-		internalError(w, r, err)
-		return
-	}
-	s.issue(w, r, account, membership, refresh, expires)
-}
-
-func (s *Server) issue(w http.ResponseWriter, r *http.Request, account Account, m Membership, refresh string, refreshExpires time.Time) {
 	issued := time.Now()
+	expires := issued.Add(s.accessTTL)
+	if !identity.ExpiresAt.IsZero() && identity.ExpiresAt.Before(expires) {
+		expires = identity.ExpiresAt
+	}
 	access, err := s.signer.Sign(token.Claims{
 		AccountID: account.ID.String(),
-		Name:      account.DisplayName,
-		GarageID:  m.GarageID.String(),
-		Role:      m.Role,
-		Rights:    m.Rights,
+		Name:      account.Username,
+		GarageID:  chosen.GarageID.String(),
+		Role:      chosen.Role,
+		Rights:    chosen.Rights,
 		IssuedAt:  issued.Unix(),
-		ExpiresAt: issued.Add(s.accessTTL).Unix(),
+		ExpiresAt: expires.Unix(),
 		ID:        uuid.NewString(),
 	})
 	if err != nil {
@@ -378,32 +265,20 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, account Account, 
 		return
 	}
 	writeJSON(w, http.StatusOK, tokenResponse{
-		AccessToken: access, TokenType: "Bearer", ExpiresIn: int(s.accessTTL / time.Second),
-		RefreshToken: refresh, RefreshExpiresAt: refreshExpires,
-		Account: account, GarageID: m.GarageID, Role: m.Role, Rights: m.Rights,
+		AccessToken: access, TokenType: "Bearer",
+		ExpiresIn: int(expires.Sub(issued) / time.Second), ExpiresAt: time.Unix(expires.Unix(), 0).UTC(),
+		Account: account, GarageID: chosen.GarageID, Role: chosen.Role, Rights: chosen.Rights,
 	})
 }
 
-func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	var req refreshRequest
-	if !decode(w, r, &req) {
-		return
-	}
-	if err := s.store.RevokeLoginSession(r.Context(), hashToken(req.RefreshToken)); err != nil {
-		internalError(w, r, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-// ---- authenticated endpoints ----
+// ---- authenticated endpoints (accounts access token) ----
 
 type authedHandler func(w http.ResponseWriter, r *http.Request, c token.Claims)
 
 func (s *Server) authed(next authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || raw == "" {
+		raw := bearer(r)
+		if raw == "" {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "missing bearer token")
 			return
 		}
@@ -423,11 +298,11 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, c token.Claims) {
 		return
 	}
 	account, err := s.store.AccountByID(r.Context(), id)
+	if errors.Is(err, ErrNotFound) {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "")
+		return
+	}
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "")
-			return
-		}
 		internalError(w, r, err)
 		return
 	}
@@ -439,43 +314,6 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, c token.Claims) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"account": account, "garage_id": c.GarageID, "role": c.Role, "rights": c.Rights, "memberships": memberships,
 	})
-}
-
-type passwordRequest struct {
-	CurrentPassword string `json:"current_password"`
-	NewPassword     string `json:"new_password"`
-}
-
-func (s *Server) changePassword(w http.ResponseWriter, r *http.Request, c token.Claims) {
-	var req passwordRequest
-	if !decode(w, r, &req) {
-		return
-	}
-	id, _ := uuid.Parse(c.AccountID)
-	account, err := s.store.AccountByID(r.Context(), id)
-	if err != nil {
-		internalError(w, r, err)
-		return
-	}
-	ok, err := VerifyPassword(account.PasswordHash, req.CurrentPassword)
-	if err != nil {
-		internalError(w, r, err)
-		return
-	}
-	if !ok {
-		writeError(w, http.StatusForbidden, "invalid_credentials", "current password is wrong")
-		return
-	}
-	hash, err := HashPassword(req.NewPassword)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid", err.Error())
-		return
-	}
-	if err := s.store.SetPassword(r.Context(), id, hash); err != nil {
-		internalError(w, r, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // managerOf checks the caller may manage members of the garage in the
@@ -518,9 +356,13 @@ func (s *Server) listMembers(w http.ResponseWriter, r *http.Request, c token.Cla
 	writeJSON(w, http.StatusOK, map[string]any{"members": members})
 }
 
+// memberRequest names the person by auth username (they must have
+// signed in to FreeBeamer once) or by auth tuner ID (works before they
+// have).
 type memberRequest struct {
-	Email string `json:"email,omitempty"`
-	Role  string `json:"role"`
+	Username  string     `json:"username,omitempty"`
+	AccountID *uuid.UUID `json:"account_id,omitempty"`
+	Role      string     `json:"role"`
 }
 
 // canAssign enforces that nobody grants a role above their own, or
@@ -551,17 +393,28 @@ func (s *Server) addMember(w http.ResponseWriter, r *http.Request, c token.Claim
 	if !decode(w, r, &req) {
 		return
 	}
-	account, err := s.store.AccountByEmail(r.Context(), req.Email)
-	if errors.Is(err, ErrNotFound) || (err == nil && account.DisabledAt != nil) {
-		writeError(w, http.StatusNotFound, "account_not_found", "no active account with that email")
-		return
-	}
-	if err != nil {
-		internalError(w, r, err)
+	var accountID uuid.UUID
+	switch {
+	case req.AccountID != nil && req.Username == "":
+		accountID = *req.AccountID
+	case req.AccountID == nil && req.Username != "":
+		account, err := s.store.AccountByUsername(r.Context(), req.Username)
+		if errors.Is(err, ErrNotFound) {
+			writeError(w, http.StatusNotFound, "account_not_found",
+				"no one with that username has signed in yet; ask them to sign in once, or use their tuner ID as account_id")
+			return
+		}
+		if err != nil {
+			internalError(w, r, err)
+			return
+		}
+		accountID = account.ID
+	default:
+		writeError(w, http.StatusBadRequest, "invalid", "give exactly one of username or account_id")
 		return
 	}
 	var target *Membership
-	if existing, err := s.store.Membership(r.Context(), account.ID, garageID); err == nil {
+	if existing, err := s.store.Membership(r.Context(), accountID, garageID); err == nil {
 		target = &existing
 	} else if !errors.Is(err, ErrNotFound) {
 		internalError(w, r, err)
@@ -570,7 +423,14 @@ func (s *Server) addMember(w http.ResponseWriter, r *http.Request, c token.Claim
 	if !s.canAssign(w, r, caller, req.Role, target) {
 		return
 	}
-	s.grant(w, r, account.ID, garageID, req.Role, caller.AccountID, http.StatusCreated)
+	if req.AccountID != nil {
+		// A tuner ID that hasn't signed in yet gets its account row now.
+		if err := s.store.CreatePendingAccount(r.Context(), accountID); err != nil {
+			internalError(w, r, err)
+			return
+		}
+	}
+	s.grant(w, r, accountID, garageID, req.Role, caller.AccountID, http.StatusCreated)
 }
 
 func (s *Server) changeMember(w http.ResponseWriter, r *http.Request, c token.Claims) {
@@ -662,8 +522,8 @@ func (s *Server) removeMember(w http.ResponseWriter, r *http.Request, c token.Cl
 
 func (s *Server) requireInternal(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if s.internalToken == "" || !ok || subtle.ConstantTimeCompare([]byte(raw), []byte(s.internalToken)) != 1 {
+		raw := bearer(r)
+		if s.internalToken == "" || raw == "" || subtle.ConstantTimeCompare([]byte(raw), []byte(s.internalToken)) != 1 {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "")
 			return
 		}
@@ -672,11 +532,12 @@ func (s *Server) requireInternal(next http.HandlerFunc) http.HandlerFunc {
 }
 
 type ownerRequest struct {
-	Email string `json:"email"`
+	// AccountID is the auth tuner ID (printed by `freebeamer-auth tuner create`).
+	AccountID uuid.UUID `json:"account_id"`
 }
 
-// bootstrapOwner makes an existing account the first owner of a garage
-// the garage service has just created.
+// bootstrapOwner makes a tuner the first owner of a garage the garage
+// service has just created. The tuner doesn't need to have signed in.
 func (s *Server) bootstrapOwner(w http.ResponseWriter, r *http.Request) {
 	garageID, err := uuid.Parse(r.PathValue("garage"))
 	if err != nil {
@@ -687,52 +548,19 @@ func (s *Server) bootstrapOwner(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	account, err := s.store.AccountByEmail(r.Context(), req.Email)
-	if errors.Is(err, ErrNotFound) || (err == nil && account.DisabledAt != nil) {
-		writeError(w, http.StatusNotFound, "account_not_found", "no active account with that email")
+	if req.AccountID == uuid.Nil {
+		writeError(w, http.StatusBadRequest, "invalid", "account_id is required")
 		return
 	}
-	if err != nil {
-		internalError(w, r, err)
-		return
-	}
-	switch err := s.store.BootstrapOwner(r.Context(), account.ID, garageID); {
+	account, err := s.store.BootstrapOwner(r.Context(), req.AccountID, garageID)
+	switch {
 	case errors.Is(err, ErrGarageHasMembers):
 		writeError(w, http.StatusConflict, "garage_has_members", "")
 	case err != nil:
 		internalError(w, r, err)
 	default:
-		writeJSON(w, http.StatusCreated, map[string]any{"account_id": account.ID, "display_name": account.DisplayName})
+		writeJSON(w, http.StatusCreated, map[string]any{"account_id": account.ID, "username": account.Username})
 	}
-}
-
-// ---- helpers ----
-
-func (s *Server) clientIP(r *http.Request) string {
-	if s.trustProxy {
-		if ip := strings.TrimSpace(r.Header.Get("X-Real-IP")); ip != "" {
-			return ip
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
-
-func newRefreshToken() (raw, hash string, err error) {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return "", "", err
-	}
-	raw = base64.RawURLEncoding.EncodeToString(b)
-	return raw, hashToken(raw), nil
-}
-
-func hashToken(raw string) string {
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:])
 }
 
 func orDefault(d, def time.Duration) time.Duration {
